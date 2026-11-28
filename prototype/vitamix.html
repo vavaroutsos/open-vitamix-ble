@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vitamix BLE Controller</title>
+    <style>
+        :root {
+            color-scheme: light dark;
+            font-family: system-ui, -apple-system, sans-serif;
+        }
+
+        body {
+            max-width: 600px;
+            margin: 20px auto;
+            padding: 0 16px;
+        }
+
+        button, select, input {
+            padding: 8px 12px;
+            font-size: 16px; /* Prevents mobile Safari/Chrome auto-zoom on focus */
+            margin: 4px 2px;
+            box-sizing: border-box;
+        }
+
+        #status, #pollStatus {
+            margin-top: 12px;
+            font-weight: bold;
+        }
+
+        #info {
+            margin-top: 12px;
+        }
+
+        #info p {
+            margin: 6px 0;
+        }
+
+        #customProfile {
+            margin-top: 20px;
+            padding: 12px;
+            border: 1px solid #888;
+            border-radius: 6px;
+        }
+
+        #customProfile h3 {
+            margin: 0 0 10px 0;
+        }
+
+        .step-row {
+            display: flex;
+            gap: 6px;
+            width: 100%;
+            max-width: 400px;
+            margin: 6px auto;
+            box-sizing: border-box;
+        }
+
+        .step-row input {
+            flex: 1 1 0;
+            min-width: 55px;
+            width: 100%;
+            padding: 8px 4px;
+            margin: 0;
+        }
+
+        .step-row button {
+            flex: 0 0 auto;
+            padding: 8px 12px;
+            margin: 0;
+        }
+
+        .profile-actions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+            margin-top: 10px;
+        }
+
+        #customNameInput {
+            flex: 1 1 180px;
+            min-width: 140px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Vitamix BLE Controller</h1>
+    <button id="connectBtn">Connect to Vitamix</button>
+    <div id="status">Not connected</div>
+    <div id="pollStatus">Poll: waiting...</div>
+    <div id="info">
+        <p><strong>Blender Telemetry:</strong> <span id="blendStatus">N/A</span></p>
+        <p><strong>Program Duration:</strong> <span id="blendCountdown">0</span> seconds</p>
+    </div>
+    <label for="profileSelect"><strong>Select Blend Program:</strong></label><br>
+    <select id="profileSelect">
+        <option value="smoothie">Smoothie (42s)</option>
+        <option value="cleaning">Self-Cleaning (35s)</option>
+        <option value="frozen_dessert">Frozen Dessert (55s)</option>
+        <option value="thick_dips">Thick Dips (60s)</option>
+        <option value="batter">Batter (60s)</option>
+        <option value="acai_bowls">Acai Bowls (80s)</option>
+    </select>
+    <button id="sendBtn">Send Program</button>
+    <button id="cancelProgramBtn" type="button">Cancel Program</button>
+    <div id="customProfile">
+        <h3>Create Custom Program (Max 4 Steps)</h3>
+        <div id="profileSteps"></div>
+        <button id="addStepBtn" type="button">Add Step</button>
+        <div class="profile-actions">
+            <input id="customNameInput" type="text" placeholder="Custom profile name...">
+            <button id="saveProfileBtn" type="button">Save Profile</button>
+            <button id="deleteProfileBtn" type="button">Delete Profile</button>
+        </div>
+    </div>
+    <script>
+        window.onerror = (msg, src, line, col) => {
+            document.getElementById('status').textContent = `JS Error (L${line}): ${msg}`;
+        };
+        window.onunhandledrejection = (e) => {
+            document.getElementById('status').textContent = `Async Error: ${e.reason?.message || e.reason}`;
+        };
+
+        const VITAMIX_SERVICE_UUID = '4a310001-cf3c-4cb9-bed6-2ea871b8d070';
+        const VITAMIX_WRITE_UUID   = '4a310002-cf3c-4cb9-bed6-2ea871b8d070';
+        const VITAMIX_NOTIFY_UUID  = '4a310003-cf3c-4cb9-bed6-2ea871b8d070';
+
+        const VITAMIX_PROGRAMS = {
+            smoothie: [{ speed: 6300, time: 10, ramp: 2 }, { speed: 22500, time: 32, ramp: 4 }],
+            cleaning: [{ speed: 7200, time: 10, ramp: 1 }, { speed: 15750, time: 15, ramp: 5 }, { speed: 7200, time: 10, ramp: 3 }],
+            frozen_dessert: [{ speed: 5625, time: 5, ramp: 5 }, { speed: 13050, time: 5, ramp: 5 }, { speed: 22500, time: 45, ramp: 1 }],
+            thick_dips: [{ speed: 4500, time: 15, ramp: 1 }, { speed: 9000, time: 5, ramp: 5 }, { speed: 13500, time: 20, ramp: 5 }, { speed: 19125, time: 20, ramp: 5 }],
+            batter: [{ speed: 22500, time: 15, ramp: 1 }, { speed: 7875, time: 45, ramp: 3 }],
+            acai_bowls: [{ speed: 16875, time: 5, ramp: 5 }, { speed: 22500, time: 75, ramp: 5 }]
+        };
+
+        // Shared DOM references
+        const statusDiv = document.getElementById('status');
+        const pollStatusDiv = document.getElementById('pollStatus');
+        const blendStatusSpan = document.getElementById('blendStatus');
+        const blendCountdownSpan = document.getElementById('blendCountdown');
+        const profileSelect = document.getElementById('profileSelect');
+        const profileSteps = document.getElementById('profileSteps');
+        const customNameInput = document.getElementById('customNameInput');
+
+        const sleep = ms => new Promise(r => setTimeout(r, ms));
+        const STORAGE_KEY = 'vitamix_custom_profiles';
+
+        const liveTelemetry = {
+            switchVal: '?',
+            nfcVal: '?',
+            motorVal: '?',
+            recipeVal: '?'
+        };
+
+        // Official Vitamix NFC Container ID -> Info lookup (from libcore.so 0xf032bc..0xf03314)
+        const CONTAINER_MAP = {
+            0x031D: { dbId: 44, name: '64 oz Low-Profile', slot: 1 },
+            0x0301: { dbId: 44, name: '64 oz Classic',     slot: 1 },
+            0x0501: { dbId: 43, name: '48 oz Wet',         slot: 2 },
+            0x0101: { dbId: 39, name: '20 oz Cup',         slot: 3 },
+            0x075D: { dbId: 45, name: '8 oz Bowl',         slot: 4 }
+        };
+
+        const blenderState = {
+            panelType: 0,      // 0 = Unknown, 1 = C-Panel (0x04/0x02), 2 = B-Panel (0x67)
+            containerRaw: 0,   // Raw 16-bit NFC ID from Reg 0x3482 (e.g., 0x031D = 797)
+            containerInfo: null
+        };
+
+        const PROFILES = {
+            smoothie: new Array(
+                { speed: 6.5, time: 10, ramp: 2 },
+                { speed: 10,  time: 32, ramp: 3 }
+            ),
+            soup: new Array(
+                { speed: 4,   time: 15,  ramp: 3 },
+                { speed: 10,  time: 330, ramp: 5 }
+            ),
+            frozen: new Array(
+                { speed: 5,   time: 10, ramp: 2 },
+                { speed: 10,  time: 45, ramp: 3 }
+            ),
+            clean: new Array(
+                { speed: 10,  time: 35, ramp: 2 }
+            )
+        };
+
+        // Official Vitamix Dial Speed (0..10) -> Motor RPM lookup table (from libcore.so 0x13f52fc)
+        const DIAL_RPM_TABLE = new Array(
+            0, 1400, 1687, 2362, 3662, 4500, 6075, 8325, 11475, 15750, 22500
+        );
+
+        let notifyCharacteristic = null;
+        let writeCharacteristic = null;
+        let ackResolver = null;
+        let notifyCount = 0;
+        let pollTimer = null;
+        let isBusy = false; // Prevents poll packets from colliding with setBlenderProgram()
+        let pollState = 0;
+
+        function onCharacteristicValueChanged(e) {
+            const v = e.target.value;
+            const hex = [];
+            for (let i = 0; i < v.byteLength; i++) {
+                hex.push(v.getUint8(i).toString(16).padStart(2, '0'));
+            }
+            notifyCount++;
+            blendStatusSpan.textContent = '#' + notifyCount + ': ' + hex.join(' ');
+            if (ackResolver) {
+                const resolve = ackResolver;
+                ackResolver = null;
+                resolve(hex.join(' '));
+            }
+        }
+
+        async function connectToVitamix() {
+            try {
+                statusDiv.textContent = 'Scanning for Vitamix...';
+                const device = await navigator.bluetooth.requestDevice({
+                    filters: [
+                        { namePrefix: 'Vitamix_1.4' },
+                        { services: [VITAMIX_SERVICE_UUID] }
+                    ]
+                });
+                const server = await device.gatt.connect();
+                statusDiv.textContent = 'Connected to ' + (device.name || 'Vitamix');
+                const service = await server.getPrimaryService(VITAMIX_SERVICE_UUID);
+
+                notifyCharacteristic = await service.getCharacteristic(VITAMIX_NOTIFY_UUID);
+                notifyCharacteristic.addEventListener('characteristicvaluechanged', onCharacteristicValueChanged);
+                await notifyCharacteristic.startNotifications();
+                await sleep(300);
+
+                writeCharacteristic = await service.getCharacteristic(VITAMIX_WRITE_UUID);
+                await detectPanel();
+            } catch (err) {
+                statusDiv.textContent = 'Error: ' + err.message;
+            }
+        }
+
+
+        // Helper: extract little-endian uint16 words from readRegisters() hex reply ("02 00 lo hi ...")
+        function parseReadWords(hexReply) {
+            const bytes = hexReply.split(' ').map(h => parseInt(h, 16));
+            const words = [];
+            for (let i = 2; i + 1 < bytes.length; i += 2) {
+                words.push((bytes.at(i + 1) << 8) | bytes.at(i));
+            }
+            return words;
+        }
+
+        // Probes hardware to determine PanelType (1, 2, or 3)
+        async function detectPanel() {
+            statusDiv.textContent = 'Probing panel type...';
+            try {
+                // Probe Slave 0x02, Reg 0x081a: ACK -> C-Panel (PanelType 1)
+                await readRegisters(0x02, 0x081a, 1);
+                blenderState.panelType = 1;
+                await initCPanel();
+            } catch (err) {
+                // Slave 0x02 timed out -> B-Panel family on Slave 0x67
+                const containerWords = parseReadWords(await readRegisters(0x67, 0x3482, 1));
+                blenderState.panelType = ((containerWords.at(0) || 0) === 0) ? 3 : 2;
+                await initBPanel();
+            }
+            startPanelPolling();
+        }
+
+        // Initializes B-Panel (PanelTypes 2, 3) once detected
+        async function initBPanel() {
+            await writeRegisters(0x67, 0x34fc, Array.of(0x0009));
+            const modeWords = parseReadWords(await readRegisters(0x67, 0x34fc, 2));
+            const containerWords = parseReadWords(await readRegisters(0x67, 0x3482, 1));
+
+            blenderState.containerRaw = containerWords.at(0) || 0;
+            blenderState.containerInfo = CONTAINER_MAP[blenderState.containerRaw] || {
+                dbId: 44,
+                name: 'Unknown (0x' + blenderState.containerRaw.toString(16) + ')',
+                slot: 1
+            };
+            statusDiv.textContent = `B-Panel Type ${blenderState.panelType} (v${modeWords.at(1)}) | Container: ${blenderState.containerInfo.name}`;
+        }
+
+        // Initializes C-Panel (PanelType 1) once detected
+        async function initCPanel() {
+            await readRegisters(0x02, 0x0001, 2);
+            await readRegisters(0x02, 0x0818, 3);
+            await readRegisters(0x03, 0x0001, 2);
+            await readRegisters(0x04, 0x0001, 2);
+
+            await writeRegisters(0x04, 0x34fc, Array.of(0x0009));
+            const modeWords = parseReadWords(await readRegisters(0x04, 0x34fc, 2));
+            const containerWords = parseReadWords(await readRegisters(0x03, 0x3640, 1));
+
+            blenderState.containerRaw = containerWords.at(0) || 0;
+            blenderState.containerInfo = CONTAINER_MAP[blenderState.containerRaw] || {
+                dbId: 44,
+                name: 'Unknown (0x' + blenderState.containerRaw.toString(16) + ')',
+                slot: 1
+            };
+            statusDiv.textContent = `C-Panel (v${modeWords.at(1)}) | Container: ${blenderState.containerInfo.name}`;
+        }
+
+        function startPanelPolling() {
+            if (pollTimer) clearInterval(pollTimer);
+            pollTimer = setInterval(async () => {
+                if (!writeCharacteristic || isBusy) return;
+                isBusy = true;
+                try {
+                    if (blenderState.panelType === 1) {
+                        await pollCPanel();
+                    } else {
+                        await pollBPanel();
+                    }
+                } catch (err) {
+                    console.warn('Poll error:', err.message);
+                } finally {
+                    isBusy = false;
+                }
+            }, 500);
+        }
+
+        // Mirrors VitamixBLEBlender::pollBPanel() — 1 register read per tick (round-robin)
+        async function pollBPanel() {
+            if (pollState === 0) {
+                const w = parseReadWords(await readRegisters(0x67, 0x347f, 1));
+                liveTelemetry.switchVal = w.at(0);
+                pollState = 1;
+            } else if (pollState === 1) {
+                const w = parseReadWords(await readRegisters(0x67, 0x3480, 2));
+                liveTelemetry.nfcVal = `${w.at(0)},${w.at(1)}`;
+                pollState = 2;
+            } else if (pollState === 2) {
+                const w = parseReadWords(await readRegisters(0x67, 0x0100, 1));
+                liveTelemetry.motorVal = w.at(0);
+                pollState = 3;
+            } else {
+                const w = parseReadWords(await readRegisters(0x67, 0x0200, 1));
+                liveTelemetry.recipeVal = w.at(0);
+                pollState = 0;
+            }
+
+            const dialHint = (liveTelemetry.recipeVal === 3 && liveTelemetry.motorVal === 0)
+                ? ' — Set dial to 1 & press Start!'
+                : '';
+
+            pollStatusDiv.textContent =
+                `Switch: ${liveTelemetry.switchVal} | ` +
+                `NFC: ${liveTelemetry.nfcVal} | ` +
+                `Motor: ${liveTelemetry.motorVal} | ` +
+                `Recipe: ${liveTelemetry.recipeVal}${dialHint}`;
+        }
+
+        // Mirrors VitamixBLEBlender::pollCPanel() — 1 register read per tick (round-robin)
+        async function pollCPanel() {
+            if (pollState === 0) {
+                const w = parseReadWords(await readRegisters(0x04, 0x347f, 1));
+                liveTelemetry.switchVal = w.at(0);
+                pollState = 1;
+            } else if (pollState === 1) {
+                const w = parseReadWords(await readRegisters(0x03, 0x3640, 1));
+                liveTelemetry.nfcVal = '0x' + (w.at(0) || 0).toString(16);
+                pollState = 2;
+            } else if (pollState === 2) {
+                const w = parseReadWords(await readRegisters(0x02, 0x3220, 4));
+                liveTelemetry.motorVal = w.at(0);
+                pollState = 3;
+            } else {
+                const w = parseReadWords(await readRegisters(0x04, 0x0100, 5));
+                liveTelemetry.recipeVal = w.at(0);
+                pollState = 0;
+            }
+
+            pollStatusDiv.textContent =
+                `Switch: ${liveTelemetry.switchVal} | ` +
+                `NFC: ${liveTelemetry.nfcVal} | ` +
+                `Motor: ${liveTelemetry.motorVal} | ` +
+                `Recipe: ${liveTelemetry.recipeVal}`;
+        }
+
+        function getEditorSteps() {
+            return Array.from(profileSteps.querySelectorAll('.step-row')).map(row => {
+                const inputs = row.querySelectorAll('input');
+                return {
+                    speed: parseFloat(inputs.item(0).value) || 0,
+                    time: parseInt(inputs.item(1).value) || 0,
+                    ramp: parseInt(inputs.item(2).value) || 0
+                };
+            });
+        }
+
+        function loadSelectedProfile(val) {
+            profileSteps.innerHTML = '';
+            let steps = [];
+
+            if (val.startsWith('custom:')) {
+                const name = val.slice('custom:'.length);
+                customNameInput.value = name;
+                steps = getSavedProfiles()[name] || [];
+            } else {
+                customNameInput.value = '';
+                steps = VITAMIX_PROGRAMS[val] || [];
+            }
+
+            steps.forEach(s => addStep(s.speed, s.time, s.ramp));
+            const totalSec = steps.reduce((sum, s) => sum + (s.time || 0), 0);
+            blendCountdownSpan.textContent = totalSec;
+        }
+
+        function dialToRpm(speedVal) {
+            // If already in RPM (> 10), return directly; otherwise interpolate 0..10 dial curve
+            if (speedVal > 10) return Math.round(speedVal);
+            const idx = Math.floor(speedVal);
+            if (idx < 0) return 0;
+            if (idx >= 10) return DIAL_RPM_TABLE.at(10);
+            const frac = speedVal - idx;
+            const rpm1 = DIAL_RPM_TABLE.at(idx);
+            const rpm2 = DIAL_RPM_TABLE.at(idx + 1);
+            return Math.round(rpm1 + frac * (rpm2 - rpm1));
+        }
+
+        // Mirrors VitamixBLEBlender::translateProgram() (0xefde4c..0xefea10)
+        function translateProgram(steps, panelType) {
+            const words = [];
+
+            // 1. Total duration header [minutes, seconds] for PanelType 1 & 2 (omitted on Type 3)
+            const totalSec = steps.reduce((sum, s) => sum + (parseInt(s.time) || 0), 0);
+            if (panelType !== 3) {
+                words.push(Math.floor(totalSec / 60));
+                words.push(totalSec % 60);
+            }
+
+            // 2. Encode active steps (splitting any step > 60s into 60s chunks, up to 4 steps)
+            let stepCount = 0;
+            for (const s of steps) {
+                const rpm = dialToRpm(s.speed);
+                const speedWord = (panelType === 3)
+                    ? Math.round((rpm / 22500) * 100)
+                    : rpm;
+                const ramp = Math.max(0, Math.round(parseFloat(s.ramp) || 0));
+                let remSec = Math.max(0, Math.round(parseFloat(s.time) || 0));
+
+                while (remSec > 0 && stepCount < 4) {
+                    const chunkSec = Math.min(remSec, 60);
+                    words.push(speedWord, chunkSec, ramp);
+                    remSec -= chunkSec;
+                    stepCount++;
+                }
+            }
+
+            // 3. Pad remaining steps up to 4 total steps
+            const padSpeed = (panelType === 3) ? 100 : 2000;
+            while (stepCount < 4) {
+                words.push(padSpeed, 0, 1);
+                stepCount++;
+            }
+
+            // 4. PanelType 3 byte-swaps every 16-bit word (0xefe6f8: orr w26, w11, w10, lsl #8)
+            if (panelType === 3) {
+                return words.map(w => ((w & 0xff) << 8) | ((w >> 8) & 0xff));
+            }
+
+            return words;
+        }
+
+        // Mirrors VitamixBLEBlender::setBlenderProgram() for PanelType 1, 2, and 3
+        async function setBlenderProgram(steps, label) {
+            if (!writeCharacteristic) {
+                statusDiv.textContent = 'Connect first.';
+                return;
+            }
+            const words = translateProgram(steps, blenderState.panelType);
+            const totalSec = steps.reduce((sum, s) => sum + (parseInt(s.time) || 0), 0);
+            blendCountdownSpan.textContent = totalSec;
+
+            const slot = (blenderState.containerInfo && blenderState.containerInfo.slot) || 1;
+            const containerMask = 1 << (slot - 1);
+
+            while (isBusy) await sleep(20);
+            isBusy = true;
+
+            try {
+                if (blenderState.panelType === 1) {
+                    // C-Panel (PanelType 1 — A3500): 7-word block writes + ready flag
+                    await writeRegisters(0x04, 0x020c, Array.of(
+                        words.at(0), words.at(1), containerMask, 0, 0, 0, 0
+                    ));
+                    await writeRegisters(0x02, 0x3202, words.slice(2, 9));
+                    await writeRegisters(0x02, 0x3209, words.slice(9, 14).concat(Array.of(100, 0)));
+                    await writeRegisters(0x02, 0x3201, Array.of(0x0001));
+                } else if (blenderState.panelType === 3) {
+                    // Old B-Panel (PanelType 3): 12 single-word writes + mask + enable + ready
+                    for (let i = 0; i < words.length; i++) {
+                        await writeRegisters(0x67, 0x3406 + i, Array.of(words.at(i)));
+                    }
+                    await writeRegisters(0x67, 0x3405, Array.of(containerMask));
+                    await writeRegisters(0x67, 0x3404, Array.of(0x0001));
+                    await writeRegisters(0x67, 0x0200, Array.of(0x0003));
+                } else {
+                    // B-Panel (PanelType 2 — A2500): 14 single-word writes + mask + ready
+                    for (let i = 0; i < words.length; i++) {
+                        await writeRegisters(0x67, 0x0201 + i, Array.of(words.at(i)));
+                    }
+                    await writeRegisters(0x67, 0x3483, Array.of(containerMask));
+                    await writeRegisters(0x67, 0x0200, Array.of(0x0003));
+                }
+
+                statusDiv.textContent = `Loaded ${label} (${totalSec}s) for ${blenderState.containerInfo.name}!`;
+            } catch (err) {
+                statusDiv.textContent = 'Error: ' + err.message;
+            } finally {
+                isBusy = false;
+            }
+        }
+
+        // Mirrors VitamixBLEBlender::cancelCurrentProgram() (0xeffbc0..0xeffd90)
+        async function cancelCurrentProgram() {
+            if (!writeCharacteristic) {
+                statusDiv.textContent = 'Not connected.';
+                return;
+            }
+
+            while (isBusy) await sleep(20);
+            isBusy = true;
+
+            try {
+                if (blenderState.panelType === 1) {
+                    // C-Panel (PanelType 1 — A3500)
+                    await writeRegisters(0x02, 0x3201, Array.of(0x0000));
+                } else if (blenderState.panelType === 3) {
+                    // Old B-Panel (PanelType 3)
+                    await writeRegisters(0x67, 0x3404, Array.of(0x0000));
+                    await writeRegisters(0x67, 0x0200, Array.of(0x0000));
+                } else {
+                    // B-Panel (PanelType 2 — A2500)
+                    await writeRegisters(0x67, 0x0200, Array.of(0x0000));
+                }
+
+                statusDiv.textContent = 'Program canceled (0x0200 = 0).';
+            } catch (err) {
+                statusDiv.textContent = 'Cancel error: ' + err.message;
+            } finally {
+                isBusy = false;
+            }
+        }
+
+        async function sendModbusFrame(pkt, label, retries = 3) {
+            for (let attempt = 1; attempt <= retries; attempt++) {
+                const ackPromise = new Promise(resolve => {
+                    ackResolver = resolve;
+                    setTimeout(() => {
+                        if (ackResolver === resolve) {
+                            ackResolver = null;
+                            resolve(null);
+                        }
+                    }, 200);
+                });
+
+                await writeCharacteristic.writeValueWithoutResponse(pkt);
+                const reply = await ackPromise;
+                if (reply !== null) {
+                    return reply;
+                }
+                console.warn('Timeout on ' + label + ', retry ' + attempt);
+            }
+            throw new Error('No ACK on ' + label);
+        }
+
+        async function writeRegisters(slave, reg, words) {
+            const pkt = new Uint8Array(5 + words.length * 2);
+            pkt.set([0x01, slave, (reg >> 8) & 0xFF, reg & 0xFF, words.length], 0);
+            for (let i = 0; i < words.length; i++) {
+                pkt.set([words.at(i) & 0xFF, (words.at(i) >> 8) & 0xFF], 5 + i * 2);
+            }
+            return await sendModbusFrame(pkt, 'write 0x' + slave.toString(16) + '/0x' + reg.toString(16));
+        }
+
+        async function readRegisters(slave, reg, count = 1) {
+            const pkt = new Uint8Array([0x02, slave, (reg >> 8) & 0xFF, reg & 0xFF, count]);
+            return await sendModbusFrame(pkt, 'read 0x' + slave.toString(16) + '/0x' + reg.toString(16));
+        }
+
+        function validateSteps(steps) {
+            if (!steps || steps.length === 0) {
+                return 'Add at least one step.';
+            }
+
+            let totalChunks = 0;
+            for (let i = 0; i < steps.length; i++) {
+                const { speed, time, ramp } = steps[i];
+                const stepNum = i + 1;
+
+                const validDial = speed >= 1 && speed <= 10;
+                const validRpm = speed >= 1400 && speed <= 22500;
+                if (!Number.isFinite(speed) || (!validDial && !validRpm)) {
+                    return `Step ${stepNum}: Speed must be 1–10 (dial) or 1400–22500 (RPM).`;
+                }
+                if (!Number.isInteger(time) || time < 1 || time > 240) {
+                    return `Step ${stepNum}: Time must be 1–240 seconds.`;
+                }
+                if (!Number.isInteger(ramp) || ramp < 0 || ramp > 60) {
+                    return `Step ${stepNum}: Ramp must be 0–60 seconds.`;
+                }
+
+                totalChunks += Math.ceil(time / 60);
+            }
+
+            if (totalChunks > 4) {
+                return `Program exceeds 4 hardware steps (splits into ${totalChunks} chunks of 60s).`;
+            }
+
+            return null;
+        }
+
+        function addStep(s = 15000, t = 15, r = 2) {
+            if (profileSteps.children.length >= 4) return;
+            const row = document.createElement('div');
+            row.className = 'step-row';
+            row.innerHTML = '<input type="number" placeholder="RPM" value="' + s + '"><input type="number" placeholder="Sec" value="' + t + '"><input type="number" placeholder="Ramp" value="' + r + '"><button type="button">X</button>';
+            row.querySelector('button').onclick = () => row.remove();
+            profileSteps.appendChild(row);
+        }
+
+        function getSavedProfiles() {
+            try {
+                return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+            } catch {
+                return {};
+            }
+        }
+
+        function refreshProfileDropdown(selectName = null) {
+            const saved = getSavedProfiles();
+            // Remove previously rendered custom options
+            Array.from(profileSelect.querySelectorAll('option[data-custom="1"]')).forEach(o => o.remove());
+
+            for (const name of Object.keys(saved)) {
+                const opt = document.createElement('option');
+                opt.value = 'custom:' + name;
+                opt.textContent = '★ ' + name;
+                opt.dataset.custom = '1';
+                profileSelect.appendChild(opt);
+            }
+
+            if (selectName && saved[selectName]) {
+                profileSelect.value = 'custom:' + selectName;
+            }
+        }
+
+        function handleProfileChange() {
+            loadSelectedProfile(profileSelect.value);
+        }
+
+        function handleSendProgram() {
+            const steps = getEditorSteps();
+            const err = validateSteps(steps);
+            if (err) {
+                statusDiv.textContent = 'Invalid profile: ' + err;
+                return;
+            }
+
+            const label = profileSelect.options[profileSelect.selectedIndex].text;
+            setBlenderProgram(steps, label);
+        }
+
+        function handleSaveProfile() {
+            const name = customNameInput.value.trim();
+            if (!name) {
+                statusDiv.textContent = 'Enter a profile name first.';
+                return;
+            }
+
+            const steps = getEditorSteps();
+            const err = validateSteps(steps);
+            if (err) {
+                statusDiv.textContent = 'Cannot save: ' + err;
+                return;
+            }
+
+            const saved = getSavedProfiles();
+            saved[name] = steps;
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+            refreshProfileDropdown(name);
+            loadSelectedProfile(profileSelect.value);
+            statusDiv.textContent = `Saved custom profile "${name}".`;
+        }
+
+        function handleDeleteProfile() {
+            if (!profileSelect.value.startsWith('custom:')) {
+                statusDiv.textContent = 'Select a saved custom profile (★) to delete.';
+                return;
+            }
+
+            const name = profileSelect.value.slice('custom:'.length);
+            const saved = getSavedProfiles();
+            delete saved[name];
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+            customNameInput.value = '';
+            refreshProfileDropdown();
+            loadSelectedProfile(profileSelect.value);
+            statusDiv.textContent = `Deleted custom profile "${name}".`;
+        }
+
+        // Event wiring
+        document.getElementById('connectBtn').addEventListener('click', connectToVitamix);
+        document.getElementById('addStepBtn').addEventListener('click', () => addStep());
+        document.getElementById('sendBtn').addEventListener('click', handleSendProgram);
+        document.getElementById('cancelProgramBtn').addEventListener('click', cancelCurrentProgram);
+        document.getElementById('saveProfileBtn').addEventListener('click', handleSaveProfile);
+        document.getElementById('deleteProfileBtn').addEventListener('click', handleDeleteProfile);
+        profileSelect.addEventListener('change', handleProfileChange);
+
+        // Initial startup
+        refreshProfileDropdown();
+        loadSelectedProfile(profileSelect.value);
+    </script>
+</body>
+</html>
