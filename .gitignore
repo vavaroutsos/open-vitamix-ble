@@ -1,0 +1,12 @@
+# Proprietary binaries & extracted assets
+*.apk
+*.db
+*.sqlite
+*.sqlite3
+*.so
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.swp
+*~
