@@ -50,4 +50,4 @@ This is an independent, clean-room open-source project and is not affiliated wit
 
 ## License
 
-MIT
+GPL 3.0
