@@ -218,12 +218,22 @@
         async function connectToVitamix() {
             try {
                 statusDiv.textContent = 'Scanning for Vitamix...';
+                const VITAMIX_SERVICE_UUID = '4a310001-cf3c-4cb9-bed6-2ea871b8d070';
+
                 const device = await navigator.bluetooth.requestDevice({
                     filters: [
                         { namePrefix: 'Vitamix_1.4' },
-                        { services: [VITAMIX_SERVICE_UUID] }
-                    ]
+                        { services: [VITAMIX_SERVICE_UUID] },
+                        {
+                            manufacturerData: [{
+                                companyIdentifier: 0x040F,
+                                dataPrefix: new Uint8Array([0x43, 0x4F, 0x2D, 0x41, 0x58]) // "CO-AX"
+                            }]
+                        }
+                    ],
+                    optionalServices: [VITAMIX_SERVICE_UUID]
                 });
+
                 const server = await device.gatt.connect();
                 statusDiv.textContent = 'Connected to ' + (device.name || 'Vitamix');
                 const service = await server.getPrimaryService(VITAMIX_SERVICE_UUID);
